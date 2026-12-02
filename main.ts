@@ -16,7 +16,12 @@ const EMPTY = 2;
 // line costs a few thousand elementary ops; ~70k line solves is ~3 s on this
 // machine, so even if several puzzles fail, the whole set stays well inside
 // the 60 s wall (target <= ~20 s). Puzzles that can be solved need far less.
-const WORK_PER_PUZZLE = 40000;
+const WORK_PER_PUZZLE = 120000;
+// A single probing trial may spend at most this many line solves; a trial
+// that hits it is inconclusive (its partial grid is not used).
+const TRIAL_CAP = 400;
+// Max probing passes per probe() call; a pass that forces nothing ends it.
+const PROBE_MAX_PASSES = 8;
 // A line is branched on only when it has at most this many placements
 // consistent with its known cells; more than that, another line is tried.
 const BRANCH_CAP = 64;
@@ -24,7 +29,7 @@ const BRANCH_CAP = 64;
 const BRANCH_TRY_LINES = 8;
 
 type Puzzle = { width: number; height: number; rows: number[][]; cols: number[][] };
-type Status = 'solved' | 'stuck' | 'contradiction';
+type Status = 'solved' | 'stuck' | 'contradiction' | 'over';
 
 function parsePuzzle(text: string): Puzzle {
   const lines = text.replace(/\r/g, '').split('\n');
@@ -182,8 +187,14 @@ class Solver {
   private rowOut: Int8Array;
   private colBuf: Int8Array;
   private colOut: Int8Array;
+  // Reused scratch for probing trials (avoids an allocation per trial).
+  private trialDr: Uint8Array;
+  private trialDc: Uint8Array;
   private work = 0;
   private over = false;
+  // Current work cap for lineOK: the puzzle budget normally, a trial cap
+  // inside a probing trial. Trials save/restore this (and `over`).
+  private cap = WORK_PER_PUZZLE;
 
   constructor(p: Puzzle) {
     this.p = p;
@@ -197,12 +208,14 @@ class Solver {
     this.rowOut = new Int8Array(p.width);
     this.colBuf = new Int8Array(p.height);
     this.colOut = new Int8Array(p.height);
+    this.trialDr = new Uint8Array(p.height);
+    this.trialDc = new Uint8Array(p.width);
   }
 
   private lineOK(line: Int8Array, clue: number[], out: Int8Array): boolean {
     if (this.over) return false;
     this.work++;
-    if (this.work > WORK_PER_PUZZLE) {
+    if (this.work > this.cap) {
       this.over = true;
       return false;
     }
@@ -225,7 +238,7 @@ class Solver {
         }
         if (unknown === 0) continue;
         if (!this.lineOK(this.rowBuf, rows[y]!, this.rowOut)) {
-          return this.over ? 'stuck' : 'contradiction';
+          return this.over ? 'over' : 'contradiction';
         }
         for (let x = 0; x < W; x++) {
           if (this.rowOut[x] !== this.rowBuf[x]) {
@@ -245,7 +258,7 @@ class Solver {
         }
         if (unknown === 0) continue;
         if (!this.lineOK(this.colBuf, cols[x]!, this.colOut)) {
-          return this.over ? 'stuck' : 'contradiction';
+          return this.over ? 'over' : 'contradiction';
         }
         for (let y = 0; y < H; y++) {
           if (this.colOut[y] !== this.colBuf[y]) {
@@ -258,7 +271,7 @@ class Solver {
     }
     for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) return 'stuck';
     const v = this.verifyFull(grid);
-    if (v === 'over') return 'stuck';
+    if (v === 'over') return 'over';
     return v ? 'solved' : 'contradiction';
   }
 
@@ -280,6 +293,113 @@ class Solver {
 
   private allDirty(): [Uint8Array, Uint8Array] {
     return [new Uint8Array(this.H).fill(1), new Uint8Array(this.W).fill(1)];
+  }
+
+  // One probing trial: set `cell` to `value` on a copy of `grid` and
+  // propagate with a small work cap. 'over' means the trial hit its cap and
+  // is inconclusive; the other statuses are conclusive. Propagation only
+  // ever sets forced cells, so a cell set to the same value in both trials
+  // of one cell is forced in the current grid.
+  private trial(grid: Int8Array, cell: number, value: number): { status: Status; grid: Int8Array } {
+    const g = grid.slice();
+    g[cell] = value;
+    const { width: W } = this.p;
+    const dr = this.trialDr;
+    const dc = this.trialDc;
+    dr.fill(0);
+    dc.fill(0);
+    dr[((cell / W) | 0)] = 1;
+    dc[cell % W] = 1;
+    const savedCap = this.cap;
+    const savedOver = this.over;
+    this.cap = Math.min(this.work + TRIAL_CAP, WORK_PER_PUZZLE);
+    this.over = false;
+    const st = this.propagate(g, dr, dc);
+    this.cap = savedCap;
+    this.over = savedOver;
+    return { status: st, grid: g };
+  }
+
+  // Probing on a grid already propagated to a fixed point ('stuck').
+  // For each unknown cell, in row-major order, both values are tried: a
+  // value that contradicts is ruled out (the other trial's forced cells are
+  // kept); when both trials only stall, the cells they agree on are set.
+  // Passes repeat until one forces nothing. A pass that forces almost
+  // nothing, or grinds while the grid stays >90% unknown, ends probing
+  // early, so the budget is not spent on trials that move nothing. Returns
+  // 'solved' / 'contradiction' / 'stuck' / 'over' (global budget exhausted).
+  probe(grid: Int8Array): Status {
+    const countUnknown = (): number => {
+      let n = 0;
+      for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) n++;
+      return n;
+    };
+    for (let pass = 0; pass < PROBE_MAX_PASSES; pass++) {
+      const before = countUnknown();
+      let moved = false;
+      for (let cell = 0; cell < grid.length; cell++) {
+        if (grid[cell] !== UNKNOWN) continue;
+        if (this.work >= WORK_PER_PUZZLE) return 'over';
+        const a = this.trial(grid, cell, FILLED);
+        if (a.status === 'solved') {
+          grid.set(a.grid);
+          return 'solved';
+        }
+        const b = this.trial(grid, cell, EMPTY);
+        if (b.status === 'solved') {
+          grid.set(b.grid);
+          return 'solved';
+        }
+        if (this.work >= WORK_PER_PUZZLE) return 'over';
+        if (a.status === 'contradiction' && b.status === 'contradiction') return 'contradiction';
+        if (a.status === 'contradiction') {
+          // FILLED is impossible: keep the EMPTY trial's forced cells.
+          if (b.status === 'stuck') grid.set(b.grid);
+          else grid[cell] = EMPTY;
+          const [dr, dc] = this.allDirty();
+          const st = this.propagate(grid, dr, dc);
+          if (st !== 'stuck') return st;
+          moved = true;
+          continue;
+        }
+        if (b.status === 'contradiction') {
+          if (a.status === 'stuck') grid.set(a.grid);
+          else grid[cell] = FILLED;
+          const [dr, dc] = this.allDirty();
+          const st = this.propagate(grid, dr, dc);
+          if (st !== 'stuck') return st;
+          moved = true;
+          continue;
+        }
+        if (a.status === 'stuck' && b.status === 'stuck') {
+          let forcedAny = false;
+          for (let i = 0; i < grid.length; i++) {
+            if (grid[i] === UNKNOWN && a.grid[i] !== UNKNOWN && a.grid[i] === b.grid[i]) {
+              grid[i] = a.grid[i];
+              forcedAny = true;
+            }
+          }
+          if (forcedAny) {
+            moved = true;
+            const [dr, dc] = this.allDirty();
+            const st = this.propagate(grid, dr, dc);
+            if (st !== 'stuck') return st;
+          }
+        }
+      }
+      if (!moved) return 'stuck';
+      // A pass is unproductive when it forces almost nothing, or when it
+      // grinds (<200 cells) while the grid is still >90% unknown (the big
+      // tier: each pass forces a handful of ~4000 cells and never cascades).
+      // Solvable puzzles cascade: the first pass alone forces hundreds.
+      const forced = before - countUnknown();
+      const unk = countUnknown();
+      if (process.env.MAKEFUN_DEBUG) {
+        console.error(`  probe pass ${pass}: forced=${forced} unknowns=${unk}/${grid.length} work=${this.work}`);
+      }
+      if (forced < 32) return 'stuck';
+    }
+    return 'stuck';
   }
 
   // The line's placements consistent with its known cells, up to `cap`
@@ -426,6 +546,10 @@ class Solver {
   }
 
   // Depth-first search. `grid` carries the branch's row/col as dirty.
+  // Probing runs only at the root (solve()): deeper nodes use plain
+  // propagation + branching, because a probe pass that forces nothing costs
+  // ~40k line solves on the big tier and the budget is better spent on the
+  // search itself.
   private dfs(grid: Int8Array, dr: Uint8Array, dc: Uint8Array): boolean {
     const st = this.propagate(grid, dr, dc);
     if (st === 'solved') return true;
@@ -477,14 +601,28 @@ class Solver {
   solve(): { grid: Int8Array; solved: boolean } {
     const grid = new Int8Array(this.W * this.H);
     const [dr, dc] = this.allDirty();
-    const st = this.propagate(grid, dr, dc);
+    let st = this.propagate(grid, dr, dc);
     if (st === 'solved') return { grid, solved: true };
-    if (st === 'contradiction') return { grid, solved: false };
+    if (st === 'contradiction' || st === 'over') return { grid, solved: false };
+    st = this.probe(grid);
+    if (st === 'solved') return { grid, solved: true };
+    if (st === 'contradiction' || st === 'over') return { grid, solved: false };
+    // Depth-first search only when probing left the grid mostly determined:
+    // a grid still >50% unknown after probing is blind guessing (the big
+    // tier leaves ~99% unknown) and the search would burn the budget for
+    // nothing. Solvable puzzles leave only a few % unknown after probing.
+    let unknown = 0;
+    for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) unknown++;
+    if (unknown * 2 > grid.length) return { grid, solved: false };
     if (!this.over) {
       const [dr2, dc2] = this.allDirty();
       if (this.dfs(grid, dr2, dc2)) return { grid, solved: true };
     }
     return { grid, solved: false };
+  }
+
+  get workUsed(): number {
+    return this.work;
   }
 }
 
@@ -515,7 +653,13 @@ function main(): void {
     // allows; either way the file below is always in the checker's format.
     let grid: Int8Array = new Int8Array(puzzle.width * puzzle.height);
     try {
-      grid = new Solver(puzzle).solve().grid;
+      const t0 = Date.now();
+      const solver = new Solver(puzzle);
+      const r = solver.solve();
+      grid = r.grid;
+      if (process.env.MAKEFUN_DEBUG) {
+        console.error(`${id}: solved=${r.solved} work=${solver.workUsed} time=${Date.now() - t0}ms`);
+      }
     } catch {
       grid = new Int8Array(puzzle.width * puzzle.height);
     }
